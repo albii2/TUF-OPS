@@ -5,7 +5,8 @@ import { Button, Card, Input, Select } from '../components/primitives';
 import { ACCOUNT_TYPES, CLUB_PROGRAM_LEVELS, REVENUE_LANES, SCHOOL_PROGRAM_LEVELS, SEASON_CODES, SPORT_OPTIONS, YOUTH_PROGRAM_LEVELS } from '../config/business';
 import { buildOpportunityDisplayName, normalizeAccountName } from '../utils/naming';
 import { createOrganization } from '../services/organizationsService';
-import { createOpportunity } from '../services/opportunitiesService';
+import { apiClient } from '../services/apiClient';
+import { getSeasonLabel } from '../utils/naming';
 import { useOrganizations } from '../hooks/useOrganizations';
 import type { TerritoryId } from '../data/mockSalesData';
 import { useToast } from '../components/toast';
@@ -50,57 +51,41 @@ export function OpportunityNewPage() {
   const navigate = useNavigate();
   const user = getStoredUser();
   const { data: organizations = [] } = useOrganizations({});
-  const [programLevel, setProgramLevel] = useState(SCHOOL_PROGRAM_LEVELS[0]);
-  const [sport, setSport] = useState(SPORT_OPTIONS[0]);
-  const [seasonCode, setSeasonCode] = useState('FA26');
-  const [lane, setLane] = useState(REVENUE_LANES[0]);
-  const [organizationId, setOrganizationId] = useState(organizations[0]?.id ?? '');
+  const params = new URLSearchParams(window.location.search);
+  const [programLevel, setProgramLevel] = useState<string>('');
+  const [receipt, setReceipt] = useState('');
+  const [nextAction, setNextAction] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [sport, setSport] = useState<string>('');
+  const [seasonCode, setSeasonCode] = useState('');
+  const [lane, setLane] = useState(REVENUE_LANES.find(x => x === params.get('lane')) ?? REVENUE_LANES[0]);
+  const [organizationId, setOrganizationId] = useState(params.get('org') || '');
   const [assignedRep, setAssignedRep] = useState(user?.role === 'REP' ? user.name : organizations[0]?.assignedRep ?? '');
-  const [value, setValue] = useState('15000');
+  const [value, setValue] = useState('');
   const [message, setMessage] = useState('');
-  const [orgNameInput, setOrgNameInput] = useState('');
+
   const { success, error } = useToast();
 
-  const levels = useMemo(() => [...SCHOOL_PROGRAM_LEVELS, ...YOUTH_PROGRAM_LEVELS, ...CLUB_PROGRAM_LEVELS], []);
+  const levels = useMemo(() => ['Youth Program', ...SCHOOL_PROGRAM_LEVELS, ...YOUTH_PROGRAM_LEVELS, ...CLUB_PROGRAM_LEVELS], []);
   const preview = buildOpportunityDisplayName({ programLevel, sport, seasonCode, lanes: [lane] });
-  const selectedOrg = organizations.find((org) => org.id === organizationId) ?? organizations[0];
+  const selectedOrg = organizations.find((org) => org.id === organizationId);
 
   useEffect(() => {
-    if (!organizationId && organizations[0]) {
-      setOrganizationId(organizations[0].id);
-      if (user?.role !== 'REP') setAssignedRep(organizations[0].assignedRep);
-    }
-  }, [organizationId, organizations, user?.role]);
+    if (selectedOrg && user?.role !== 'REP') setAssignedRep(selectedOrg.assignedRep || 'Unassigned');
+  }, [organizationId, selectedOrg?.assignedRep, user?.role]);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setMessage('');
 
-    // Resolve organization — typed name takes priority
-    let resolvedOrg = selectedOrg;
-    if (orgNameInput.trim()) {
-      const normalizedName = normalizeAccountName(orgNameInput);
-      const existing = organizations.find((o) => o.name.toLowerCase() === normalizedName.toLowerCase());
-      if (existing) {
-        resolvedOrg = existing;
-      } else {
-        // Auto-create the org
-        const newOrg = await createOrganization({
-          name: normalizedName,
-          accountType: 'School',
-          city: '',
-          state: 'MN',
-          territory: 'metro',
-          assignedRep: assignedRep || user?.name || 'Unassigned',
-          assignedDirector: 'Unassigned',
-        });
-        resolvedOrg = newOrg;
-      }
+    if (saving) return;
+    const resolvedOrg = selectedOrg;
+    if (!/^(SP|SU|FA|WI)\d{2}$/.test(seasonCode) || !programLevel || !sport) {
+      setMessage('Choose a level and sport, then enter a season such as SP27.'); return;
     }
-
     const missing: string[] = [];
     if (!resolvedOrg) {
-      setMessage('No organization selected. Type a school name or select one from the list.');
+      setMessage('No organization selected. Select an existing organization.');
       error('Opportunity creation failed: No organization selected.');
       return;
     }
@@ -115,27 +100,47 @@ export function OpportunityNewPage() {
       error(`Opportunity creation failed: ${detail}`);
       return;
     }
+    setSaving(true);
+    let savedId = '';
     try {
-      const created = await createOpportunity({
-        name: preview,
-        organizationId: resolvedOrg.id,
-        organizationName: resolvedOrg.name,
-        programLevel,
-        sport,
-        seasonCode,
-        lane,
-        assignedRep: assignedRep || resolvedOrg.assignedRep,
-        value: Number(value) || 0,
-        organizationAssignedDirector: resolvedOrg.assignedDirector,
-      });
-      success('Opportunity created.');
+      const payload = {
+        name: resolvedOrg.name + ' — ' + preview,
+        organization_id: Number(resolvedOrg.id), sport,
+        season: getSeasonLabel(seasonCode).toUpperCase(), year: 2000 + Number(seasonCode.slice(2)),
+        channel_type: lane, deal_type: lane, assignedRep: assignedRep || resolvedOrg.assignedRep,
+        value: Number(value) || 0, next_action: nextAction.trim() || undefined,
+      };
+      const created = await apiClient<{id:number}>('/opportunities', {method:'POST', body:payload});
+      if (!created.id) throw Error('No opportunity ID returned. Check the pipeline before retrying.');
+      savedId = String(created.id);
+      const deal = await apiClient<typeof payload>('/opportunities/' + savedId);
+      if (String(deal.organization_id) !== String(resolvedOrg.id) || deal.channel_type !== lane ||
+          Number(deal.year) !== payload.year || deal.season !== payload.season || deal.sport !== sport)
+        throw Error('Check organization, lane, sport and season before logging activity.');
+      if (receipt.trim()) {
+        const description = receipt.trim();
+        const history = () => apiClient<Array<{description:string}>>('/activities/opportunity/' + savedId);
+        const recorded = async () => (await history()).some(row => row.description === description);
+        if (!await recorded()) {
+          if (!Number(user?.id)) throw Error('Operator identity unavailable.');
+          await apiClient('/activities', {method:'POST', body:{
+            type:'EMAIL', organization_id:payload.organization_id, opportunity_id:created.id,
+            description, created_by:Number(user?.id), completed:true
+          }});
+          if (!await recorded()) throw Error('Email record could not be verified.');
+        }
+      }
+      success('Opportunity verified.');
       navigate(`/opportunities/${created.id}`);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : 'Please check the opportunity fields and try again.';
+      setSaving(false);
+      const detail = err instanceof Error ? err.message : 'Check the opportunity fields.';
+      if (savedId) { setMessage('Check saved opportunity ' + savedId + ' before retrying. ' + detail); return; }
       setMessage(detail);
       error(`Opportunity creation failed: ${detail}`);
     }
   };
 
-  return <Card title="New Opportunity"><form onSubmit={onSubmit} className="grid gap-2 md:grid-cols-2"><div><label className="text-xs text-slate-400">Organization <span className="text-rose-300">*</span></label><Input value={orgNameInput} onChange={(e)=>setOrgNameInput(e.target.value)} onBlur={()=>setOrgNameInput(normalizeAccountName(orgNameInput))} placeholder="Type or select school name..." /></div><Select value={organizationId} onChange={(e)=>{ const next = organizations.find((org) => org.id === e.target.value); setOrganizationId(e.target.value); if (next && user?.role !== 'REP') setAssignedRep(next.assignedRep); }}>{organizations.map((org)=><option key={org.id} value={org.id}>{org.name}</option>)}</Select><Input value={assignedRep} onChange={(e)=>setAssignedRep(e.target.value)} placeholder="Assigned Rep" disabled={user?.role === 'REP'} /><Select value={programLevel} onChange={(e)=>setProgramLevel(e.target.value as typeof programLevel)}>{levels.map((l)=><option key={l}>{l}</option>)}</Select><Select value={sport} onChange={(e)=>setSport(e.target.value as typeof sport)}>{SPORT_OPTIONS.map((s)=><option key={s}>{s}</option>)}</Select><Input value={seasonCode} onChange={(e)=>setSeasonCode(e.target.value.toUpperCase())} placeholder={`Season code (${SEASON_CODES.join('/')})`} /><Select value={lane} onChange={(e)=>setLane(e.target.value as typeof lane)}>{REVENUE_LANES.map((l)=><option key={l}>{l}</option>)}</Select><Input inputMode="numeric" value={value} onChange={(e)=>setValue(e.target.value.replace(/[^\d]/g, ''))} placeholder="Estimated Value" /><p className="md:col-span-2 text-sm text-cyan-200">Display Name Preview: {preview}</p><Button type="submit" className="md:col-span-2">Create Opportunity</Button>{message ? <p className="text-sm text-amber-200 md:col-span-2">{message}</p> : null}</form></Card>;
+  return <Card title="New Opportunity"><form onSubmit={onSubmit} className="grid gap-2 md:grid-cols-2"><Select aria-label="Organization" value={organizationId} onChange={(e)=>{ const next = organizations.find((org) => org.id === e.target.value); setOrganizationId(e.target.value); if (next && user?.role !== 'REP') setAssignedRep(next.assignedRep); }}><option value="">Select an organization</option>{organizations.map((org)=><option key={org.id} value={org.id}>{org.name}</option>)}</Select><Input value={assignedRep} onChange={(e)=>setAssignedRep(e.target.value)} placeholder="Assigned Rep" disabled={user?.role === 'REP'} /><Select value={programLevel} onChange={(e)=>setProgramLevel(e.target.value as typeof programLevel)}><option value="">Program level</option>{levels.map((l)=><option key={l}>{l}</option>)}</Select><Select value={sport} onChange={(e)=>setSport(e.target.value as typeof sport)}><option value="">Sport</option>{SPORT_OPTIONS.map((s)=><option key={s}>{s}</option>)}</Select><Input value={seasonCode} onChange={(e)=>setSeasonCode(e.target.value.toUpperCase())} placeholder={`Season code (${SEASON_CODES.join('/')})`} /><Select value={lane} onChange={(e)=>setLane(e.target.value as typeof lane)}>{REVENUE_LANES.map((l)=><option key={l}>{l}</option>)}</Select><Input inputMode="numeric" value={value} onChange={(e)=>setValue(e.target.value.replace(/[^\d]/g, ''))} placeholder="Estimated Value" /><Input placeholder="Next action and review date" value={nextAction} onChange={e=>setNextAction(e.target.value)} /><Input placeholder="Prior email receipt (optional, no send)" value={receipt} onChange={e=>setReceipt(e.target.value)} /><p className="md:col-span-2 text-sm text-cyan-200">Display Name Preview: {preview}</p><Button type="submit" className="md:col-span-2" disabled={saving}>Create Opportunity</Button>{message ? <p className="text-sm text-amber-200 md:col-span-2">{message}</p> : null}</form></Card>;
 }
+
