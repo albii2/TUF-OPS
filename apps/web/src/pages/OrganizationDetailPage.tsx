@@ -8,7 +8,7 @@ import { useOrganizationById } from '../hooks/useOrganizations';
 import { useOpportunities } from '../hooks/useOpportunities';
 import { useOrders } from '../hooks/useOrders';
 import { useActivities } from '../hooks/useReports';
-import { createOpportunity, getRevenueLanes } from '../services/opportunitiesService';
+import { getRevenueLanes } from '../services/opportunitiesService';
 import { updateOrganization, deleteOrganization } from '../services/organizationsService';
 import { createEcosystemReferral, referredOrganizationTypes, warmIntroductionStatuses, type ReferredOrganizationType, type WarmIntroductionStatus } from '../services/ecosystemReferralsService';
 import { useEcosystemReferrals } from '../hooks/useEcosystemReferrals';
@@ -80,24 +80,7 @@ export function OrganizationDetailPage() {
       return;
     }
 
-    const laneData = (org.laneStatuses || {})[lane];
-    const laneInfo = laneData || { estimatedValue: 5000 };
-    const createdOpportunity = await createOpportunity({
-      name: `${org.name} - ${lane.replace(/_/g, ' ')}`,
-      organizationId: id,
-      organizationName: org.name,
-      programLevel: 'Varsity',
-      sport: activeSports[0] ?? 'Football',
-      seasonCode: String(new Date().getFullYear()),
-      lane,
-      assignedRep: org.assignedRep,
-      value: laneInfo.estimatedValue || 5000,
-      organizationAssignedDirector: org.assignedDirector,
-    });
-
-    const activityMsg = `Created ${lane.replace(/_/g, ' ')} lane opportunity: ${createdOpportunity.title}.`;
-    createActivity({ entityType: 'ORGANIZATION', entityId: id, message: activityMsg }).catch(console.error);
-    setLaneMessage(`${lane.replace(/_/g, ' ')} opportunity created. Open ${createdOpportunity.title} below to contact the coach and start Discovery.`);
+    navigate('/opportunities/new?org=' + encodeURIComponent(id) + '&lane=' + encodeURIComponent(lane));
   };
 
   const submitReferral = () => {
@@ -226,7 +209,7 @@ export function OrganizationDetailPage() {
                 <p className="text-lg font-semibold text-cyan-300">{formatCurrency(laneInfo.estimatedValue)}</p>
                 <p className="text-xs text-slate-400">Active Opps: {laneInfo.activeOpportunityCount}</p>
                 <p className="text-xs text-slate-300">Next: {laneInfo.nextAction}</p>
-                <Button className="w-full" onClick={() => attackLane(lane)}>Attack This Lane</Button>
+                <Button className="w-full" onClick={() => attackLane(lane)}>Review New Opportunity</Button>
               </div>
             </Card>
           );
@@ -319,3 +302,4 @@ export function OrganizationDetailPage() {
     </div>
   );
 }
+
