@@ -98,9 +98,16 @@ function CertificationProtected({ user, path, children }: { user: AppUser | null
 export default function App() {
   const [user, setUser] = useState<AppUser | null>(null);
 
+  const [checkingSession, setCheckingSession] = useState(true);
   // Fetch current user from server on mount — server-authoritative identity
   useEffect(() => {
-    fetchCurrentUser().then(setUser);
+    let live = true;
+    fetchCurrentUser().then(current => {
+      if (live) setUser(current);
+    }).finally(() => {
+      if (live) setCheckingSession(false);
+    });
+    return () => { live = false; };
   }, []);
 
   useEffect(() => {
@@ -112,6 +119,7 @@ export default function App() {
     return () => window.removeEventListener('tuf:user-updated', syncUser);
   }, []);
 
+  if (checkingSession) return <main role="status">Checking operator session…</main>;
   return (
     <Routes>
       <Route path="/login" element={<LoginPage setUser={setUser} />} />
